@@ -6,12 +6,14 @@ from pathlib import Path
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
-from starlette.responses import FileResponse, JSONResponse
+from starlette.requests import ClientDisconnect
+from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from .files import IMAGE_LIMIT, TEXT_LIMIT, FileError, FileStore
 from .security import allowed_hosts_for, is_allowed_host
+from .uploads import UploadStore
 
 STATIC = Path(__file__).parent / "static"
 
@@ -79,6 +81,7 @@ async def handle_error(request, error):
 def create_app(directory=".", *, host="127.0.0.1", allowed_hosts=()):
     trusted_hosts = allowed_hosts_for(host, allowed_hosts)
     store = FileStore(directory)
+    uploads = UploadStore(store)
 
     def index(request):
         return FileResponse(
@@ -94,18 +97,26 @@ def create_app(directory=".", *, host="127.0.0.1", allowed_hosts=()):
     def read_text(request):
         return JSONResponse(store.text(request.query_params.get("path", "")))
 
-    async def save_text(request):
-        # Bound JSON before decoding, allowing for JSON's escaped representation.
+    async def read_json(request, limit, message):
         chunks = bytearray()
         async for chunk in request.stream():
             chunks.extend(chunk)
-            if len(chunks) > TEXT_LIMIT * 6 + 8192:
-                raise FileError("Text editing is limited to 10 MiB.", 413)
+            if len(chunks) > limit:
+                raise FileError(message, 413)
         try:
             body = json.loads(chunks)
         except (ValueError, UnicodeDecodeError):
             raise FileError("Invalid JSON.")
-        if not isinstance(body, dict) or "path" not in body or "content" not in body:
+        if not isinstance(body, dict):
+            raise FileError("Provide a JSON object.")
+        return body
+
+    async def save_text(request):
+        # Bound JSON before decoding, allowing for JSON's escaped representation.
+        body = await read_json(
+            request, TEXT_LIMIT * 6 + 8192, "Text editing is limited to 10 MiB."
+        )
+        if "path" not in body or "content" not in body:
             raise FileError("Provide path and content.")
         result = await run_in_threadpool(
             store.save_text, body["path"], body["content"], body.get("version")
@@ -123,6 +134,50 @@ def create_app(directory=".", *, host="127.0.0.1", allowed_hosts=()):
                 raise FileError("Invalid version.")
             result = await run_in_threadpool(store.write, relative, file.file, expected)
             return JSONResponse(result, status_code=201)
+
+    async def start_upload(request):
+        body = await read_json(request, 65536, "This request is too large.")
+        result = await run_in_threadpool(
+            uploads.start,
+            body.get("path"),
+            body.get("name"),
+            body.get("size"),
+            body.get("modified"),
+            body.get("version"),
+        )
+        return JSONResponse(result)
+
+    async def upload_piece(request):
+        encoding = request.headers.get("content-encoding", "identity")
+        if encoding not in {"gzip", "identity"}:
+            raise FileError("Pieces can only be compressed with gzip.", 415)
+        writer = await run_in_threadpool(
+            uploads.piece,
+            request.path_params["upload_id"],
+            request.path_params["index"],
+            encoding == "gzip",
+        )
+        try:
+            async for chunk in request.stream():
+                await run_in_threadpool(writer.feed, chunk)
+            await run_in_threadpool(writer.finish)
+        except ClientDisconnect:
+            # Expected on an unreliable connection. The browser sends the piece again.
+            return Response(status_code=400)
+        finally:
+            writer.close()
+        return JSONResponse({"received": request.path_params["index"]})
+
+    async def finish_upload(request):
+        body = await read_json(request, 65536, "This request is too large.")
+        result = await run_in_threadpool(
+            uploads.finish, request.path_params["upload_id"], body.get("version")
+        )
+        return JSONResponse(result, status_code=201)
+
+    def discard_upload(request):
+        uploads.discard(request.path_params["upload_id"])
+        return JSONResponse({"discarded": True})
 
     def download(request):
         path = store.regular_file(request.query_params.get("path", ""))
@@ -159,6 +214,12 @@ def create_app(directory=".", *, host="127.0.0.1", allowed_hosts=()):
             Route("/api/text", read_text, methods=["GET"]),
             Route("/api/text", save_text, methods=["PUT"]),
             Route("/api/upload", upload, methods=["POST"]),
+            Route("/api/uploads", start_upload, methods=["POST"]),
+            Route("/api/uploads/{upload_id}", finish_upload, methods=["POST"]),
+            Route("/api/uploads/{upload_id}", discard_upload, methods=["DELETE"]),
+            Route(
+                "/api/uploads/{upload_id}/{index:int}", upload_piece, methods=["PUT"]
+            ),
             Route("/api/download", download),
             Route("/api/file", delete, methods=["DELETE"]),
             Route("/api/image", image),
