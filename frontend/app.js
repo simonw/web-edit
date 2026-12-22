@@ -7,6 +7,7 @@ import { html } from "@codemirror/lang-html";
 import { css } from "@codemirror/lang-css";
 import { json } from "@codemirror/lang-json";
 import { markdown } from "@codemirror/lang-markdown";
+import { PieceUpload, discardUpload } from "./uploads.js";
 
 const $ = (id) => document.getElementById(id);
 const loadingTemplate = document.querySelector(".loading-state").cloneNode(true);
@@ -358,20 +359,24 @@ function updateItem(item) {
   item.progress.value = item.percent;
   item.status.textContent = item.message;
   item.controls.replaceChildren();
-  if (item.state === "error") {
-    const retry = element("button", "secondary", item.conflict ? "Replace existing" : "Retry");
+  if (["error", "paused"].includes(item.state)) {
+    const retry = element("button", "secondary", item.conflict ? "Replace existing" : item.state === "paused" ? "Resume" : "Retry");
     retry.addEventListener("click", async () => {
       if (item.conflict && !await confirmAction("Replace existing file", `Replace the existing file at ${item.input.value}?`, "Replace file")) return;
-      item.version = item.conflict?.version;
+      if (item.conflict) item.version = item.conflict.version;
       item.state = "pending"; item.message = "Waiting…"; updateItem(item); pump();
     });
     item.controls.append(retry);
   }
-  if (!["done", "pending"].includes(item.state)) {
-    const remove = element("button", "secondary", item.state === "uploading" ? "Cancel" : "Remove");
+  if (item.state === "uploading") {
+    const pause = element("button", "secondary", "Pause");
+    pause.addEventListener("click", () => item.upload.pause());
+    item.controls.append(pause);
+  } else if (!["done", "pending"].includes(item.state)) {
+    const remove = element("button", "secondary", "Remove");
     remove.addEventListener("click", () => {
-      if (item.state === "uploading") item.xhr.abort();
-      else { queue.splice(queue.indexOf(item), 1); item.row.remove(); updateQueue(); }
+      if (item.uploadId) discardUpload(item.uploadId);
+      queue.splice(queue.indexOf(item), 1); item.row.remove(); updateQueue();
     });
     item.controls.append(remove);
   }
@@ -383,47 +388,50 @@ function addFiles(files) {
     item.row = element("div", "upload-item");
     const label = element("label", "", `Destination for ${file.name}`);
     item.input = element("input"); item.input.value = joinPath($("upload-folder").value, file.name); item.input.spellcheck = false;
-    item.input.addEventListener("input", () => { item.version = undefined; item.conflict = null; item.state = "queued"; item.message = `${size(file.size)} · Ready to upload`; updateItem(item); });
+    item.input.addEventListener("input", () => { item.version = undefined; item.conflict = null; item.percent = 0; item.pieces.replaceChildren(); item.state = "queued"; item.message = `${size(file.size)} · Ready to upload`; updateItem(item); });
     label.append(item.input);
     const info = element("div", "upload-info");
     item.status = element("span", "upload-status"); item.status.setAttribute("role", "status");
     item.controls = element("div", "upload-controls"); info.append(item.status, item.controls);
     item.progress = element("progress"); item.progress.max = 100; item.progress.value = 0; item.progress.setAttribute("aria-label", `Upload progress for ${file.name}`);
-    item.row.append(label, info, item.progress); $("upload-list").append(item.row);
+    item.pieces = element("div", "upload-pieces"); item.pieces.setAttribute("aria-hidden", "true");
+    item.row.append(label, info, item.progress, item.pieces); $("upload-list").append(item.row);
     queue.push(item); updateItem(item);
   }
 }
-function uploadFile(item) {
-  return new Promise((resolve) => {
-    const xhr = new XMLHttpRequest(); item.xhr = xhr;
-    xhr.open("POST", "./api/upload"); xhr.setRequestHeader("X-Web-Edit", "1");
-    xhr.upload.addEventListener("progress", (event) => {
-      if (event.lengthComputable) {
-        item.percent = Math.round(event.loaded / event.total * 100);
-        item.message = item.percent === 100 ? "Saving on server…" : `${item.percent}% · ${size(item.file.size)}`;
-        item.progress.value = item.percent; item.status.textContent = item.message;
-      }
-    });
-    const fail = (message) => { item.state = "error"; item.message = message; };
-    xhr.addEventListener("load", () => {
-      let data;
-      try { data = JSON.parse(xhr.responseText); } catch { data = { error: `Upload failed (${xhr.status}).` }; }
-      if (xhr.status >= 200 && xhr.status < 300) { item.state = "done"; item.percent = 100; item.message = `${size(item.file.size)} · Uploaded`; item.conflict = null; }
-      else { fail(data.error || "Upload failed."); item.conflict = xhr.status === 409 && data.version ? data : null; }
-    });
-    xhr.addEventListener("error", () => fail("Connection failed. Retry this file."));
-    xhr.addEventListener("abort", () => fail("Upload cancelled. You can retry."));
-    xhr.addEventListener("loadend", resolve);
-    const form = new FormData(); form.append("file", item.file); form.append("path", item.input.value);
-    if (item.version) form.append("version", item.version);
-    xhr.send(form);
-  });
+async function uploadFile(item) {
+  try {
+    await item.upload.run();
+    item.state = "done"; item.percent = 100; item.conflict = null;
+    const { sent, raw } = item.upload;
+    item.message = `${size(item.file.size)} · Uploaded${sent < raw ? ` · Compressed to ${Math.round(sent / raw * 100)}%` : ""}`;
+  } catch (error) {
+    for (const cell of item.pieces.querySelectorAll(".sending")) cell.className = "";
+    item.state = error.paused ? "paused" : "error";
+    item.message = error.paused ? `Paused at ${item.percent}%` : error.message || "Upload failed.";
+    item.conflict = error.status === 409 && error.data?.version ? error.data : null;
+  }
+}
+function showProgress(item, { percent, done, total, retrying, saving, received, sending }) {
+  if (received) {
+    if (item.pieces.children.length !== total) item.pieces.replaceChildren(...Array.from({ length: total }, () => element("span")));
+    [...item.pieces.children].forEach((cell, index) => { cell.className = received.has(index) ? "received" : sending.has(index) ? "sending" : ""; });
+  }
+  item.percent = percent;
+  item.message = saving ? "Saving on server…" : `${percent}% · ${done} of ${total} pieces · ${size(item.file.size)}${retrying ? " · Connection problem, retrying…" : ""}`;
+  item.progress.value = percent; item.status.textContent = item.message;
 }
 function pump() {
-  while (activeUploads < 3) {
+  // One file at a time, as each file already sends several pieces at once.
+  while (activeUploads < 1) {
     const item = queue.find((candidate) => candidate.state === "pending");
     if (!item) break;
-    item.state = "uploading"; item.message = "Uploading…"; item.percent = 0; activeUploads++; updateItem(item);
+    item.state = "uploading"; item.message = "Uploading…"; activeUploads++;
+    item.upload = new PieceUpload(item.file, item.input.value, item.version, {
+      onStart: (id) => { item.uploadId = id; },
+      onProgress: (progress) => showProgress(item, progress),
+    });
+    updateItem(item);
     uploadFile(item).finally(async () => {
       activeUploads--; updateItem(item); pump();
       if (!activeUploads && !$("browser").hidden) {
